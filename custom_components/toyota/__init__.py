@@ -415,9 +415,30 @@ async def async_setup_entry(  # pylint: disable=too-many-statements # noqa: PLR0
         "POST accepted but cache not yet warm").
         """
         opts = _strategy_options()
-        post_response = await _call_tagged(
-            "refresh_status", vin, vehicle.refresh_status()
-        )
+        try:
+            post_response = await _call_tagged(
+                "refresh_status", vin, vehicle.refresh_status()
+            )
+        except (
+            ToyotaApiError,
+            httpx.ConnectTimeout,
+            httpcore.ConnectTimeout,
+            asyncioexceptions.TimeoutError,
+            httpx.ReadTimeout,
+        ):
+            # The wake POST is best-effort: treat a transport/gateway failure
+            # here the same as a wake that never advanced occurrence_date,
+            # rather than letting it propagate and discard this cycle's
+            # already-fetched Phase 1 data (telemetry, trip_history, ...).
+            on_wake_failed(state, opts)
+            if state.soft_disabled:
+                _LOGGER.warning(
+                    "Toyota soft-disabled status refresh for vin=...%s "
+                    "(%d consecutive failed wakes)",
+                    vin[-6:],
+                    state.consecutive_failed_wakes,
+                )
+            return
         state.last_post_attempt_at = dt_util.now()
 
         # Layer 1: gateway-level acceptance. payload.return_code "000000" =
@@ -571,6 +592,30 @@ async def async_setup_entry(  # pylint: disable=too-many-statements # noqa: PLR0
         if cached is not None:
             vehicle._endpoint_data["status"] = cached  # noqa: SLF001
 
+    async def _fetch_trip_history(vehicle: Vehicle, vin: str | None) -> None:
+        """Fetch trip_history as its own isolated call.
+
+        pytoyoda's update() has no per-endpoint fault isolation - it's a
+        plain sequential loop that aborts on the first failing endpoint -
+        and trip_history is last in that list, so any earlier hiccup
+        (telemetry, notifications, service_history, ...) silently starves
+        the last_trip sensor for the whole cycle. Fetching it separately
+        means it only fails when it actually fails.
+        """
+        try:
+            await asyncio.wait_for(
+                _call_tagged(
+                    "trip_history", vin, vehicle.update(only=["trip_history"])
+                ),
+                STATUS_FETCH_BUDGET_S,
+            )
+        except (ToyotaApiError, ToyotaInternalError) as ex:
+            _LOGGER.warning(
+                "trip_history fetch failed for vin=...%s (%s), continuing",
+                (vin or "")[-6:],
+                _error_code(ex),
+            )
+
     async def _refresh_one_vehicle(vehicle: Vehicle) -> VehicleData:
         """Fetch one vehicle's full data.
 
@@ -599,7 +644,11 @@ async def async_setup_entry(  # pylint: disable=too-many-statements # noqa: PLR0
         # the whole refresh; the rest of the snapshot still builds from cache.
         try:
             await asyncio.wait_for(
-                _call_tagged("vehicle.update", vin, vehicle.update(skip=["status"])),
+                _call_tagged(
+                    "vehicle.update",
+                    vin,
+                    vehicle.update(skip=["status", "trip_history"]),
+                ),
                 STATUS_FETCH_BUDGET_S,
             )
         except (ToyotaApiError, ToyotaInternalError) as ex:
@@ -608,6 +657,10 @@ async def async_setup_entry(  # pylint: disable=too-many-statements # noqa: PLR0
                 (vin or "")[-6:],
                 _error_code(ex),
             )
+
+        # trip_history is fetched as its own isolated call rather than as
+        # part of the batch above - see _fetch_trip_history for why.
+        await _fetch_trip_history(vehicle, vin)
 
         # Build snapshot for the strategy.
         current_odometer_km: float | None = None

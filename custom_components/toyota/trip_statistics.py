@@ -156,7 +156,7 @@ def _import_statistics(hass: HomeAssistant, vin: str, trips: list[dict[str, Any]
 
     prefix = f"{DOMAIN}:{vin.lower()}"
 
-    def _push(stat_id: str, name: str, unit: str, rows: list[StatisticData]) -> None:
+    def _push(stat_id: str, name: str, unit: str, unit_class: str | None, rows: list[StatisticData]) -> None:
         if not rows:
             return
         async_add_external_statistics(
@@ -169,14 +169,15 @@ def _import_statistics(hass: HomeAssistant, vin: str, trips: list[dict[str, Any]
                 source=DOMAIN,
                 statistic_id=f"{prefix}_{stat_id}",
                 unit_of_measurement=unit,
+                unit_class=unit_class,
             ),
             rows,
         )
 
-    _push("trip_distance", "Trip distance", "km", _to_rows(dist_buckets))
-    _push("trip_fuel_consumed", "Trip fuel consumed", "L", _to_rows(fuel_buckets))
-    _push("trip_ev_distance", "Trip EV distance", "km", _to_rows(ev_buckets))
-    _push("trip_duration_min", "Trip duration", "min", _to_rows(dur_buckets))
+    _push("trip_distance", "Trip distance", "km", "distance", _to_rows(dist_buckets))
+    _push("trip_fuel_consumed", "Trip fuel consumed", "L", "volume", _to_rows(fuel_buckets))
+    _push("trip_ev_distance", "Trip EV distance", "km", "distance", _to_rows(ev_buckets))
+    _push("trip_duration_min", "Trip duration", "min", None, _to_rows(dur_buckets))
 
 
 # ---------------------------------------------------------------------------
