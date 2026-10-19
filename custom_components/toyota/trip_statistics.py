@@ -26,16 +26,18 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from .const import DOMAIN
 
 if TYPE_CHECKING:
-    from homeassistant.helpers.update_coordinator import DataUpdateCoordinator as MainCoordinator
+    from homeassistant.helpers.update_coordinator import (
+        DataUpdateCoordinator as MainCoordinator,
+    )
 
 _LOGGER = logging.getLogger(__name__)
 
 STORAGE_VERSION = 1
 # Bump when the statistics format changes to force a full re-import on next run.
 _STATISTICS_VERSION = 1
-_INTER_CALL_DELAY = 1.5      # seconds between consecutive get_trips() calls
+_INTER_CALL_DELAY = 1.5  # seconds between consecutive get_trips() calls
 _INCREMENTAL_LOOKBACK_DAYS = 60
-_MAX_EMPTY_MONTHS = 3         # stop backfill after this many consecutive empty months
+_MAX_EMPTY_MONTHS = 3  # stop backfill after this many consecutive empty months
 _MAX_YEARS_BACK = 10
 UPDATE_INTERVAL = timedelta(hours=6)
 
@@ -43,6 +45,7 @@ UPDATE_INTERVAL = timedelta(hours=6)
 # ---------------------------------------------------------------------------
 # Trip serialisation
 # ---------------------------------------------------------------------------
+
 
 def _trip_to_dict(trip: Any) -> dict[str, Any]:
     """Serialise a pytoyoda Trip to a JSON-serialisable dict."""
@@ -53,7 +56,9 @@ def _trip_to_dict(trip: Any) -> dict[str, Any]:
     return {
         "start_time": trip.start_time.isoformat() if trip.start_time else None,
         "end_time": trip.end_time.isoformat() if trip.end_time else None,
-        "duration_seconds": int(trip.duration.total_seconds()) if trip.duration else None,
+        "duration_seconds": int(trip.duration.total_seconds())
+        if trip.duration
+        else None,
         "distance_km": trip.distance,
         "fuel_consumed_l": trip.fuel_consumed,
         "avg_fuel_l100km": trip.average_fuel_consumed,
@@ -69,6 +74,7 @@ def _trip_to_dict(trip: Any) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Date helpers
 # ---------------------------------------------------------------------------
+
 
 def _month_start(d: date) -> date:
     return d.replace(day=1)
@@ -88,7 +94,10 @@ def _prev_month(d: date) -> date:
 # Statistics import
 # ---------------------------------------------------------------------------
 
-def _import_statistics(hass: HomeAssistant, vin: str, trips: list[dict[str, Any]]) -> None:
+
+def _import_statistics(
+    hass: HomeAssistant, vin: str, trips: list[dict[str, Any]]
+) -> None:
     """Compute cumulative sums from sorted trips and push to HA recorder.
 
     HA requires statistics timestamps to be on hourly boundaries. Trips that
@@ -111,7 +120,9 @@ def _import_statistics(hass: HomeAssistant, vin: str, trips: list[dict[str, Any]
     cum_dist = cum_fuel = cum_ev = cum_dur = 0.0
 
     for t in valid:
-        hour = datetime.fromisoformat(t["start_time"]).replace(minute=0, second=0, microsecond=0)
+        hour = datetime.fromisoformat(t["start_time"]).replace(
+            minute=0, second=0, microsecond=0
+        )
 
         dist = t.get("distance_km") or 0.0
         cum_dist += dist
@@ -156,7 +167,13 @@ def _import_statistics(hass: HomeAssistant, vin: str, trips: list[dict[str, Any]
 
     prefix = f"{DOMAIN}:{vin.lower()}"
 
-    def _push(stat_id: str, name: str, unit: str, unit_class: str | None, rows: list[StatisticData]) -> None:
+    def _push(
+        stat_id: str,
+        name: str,
+        unit: str,
+        unit_class: str | None,
+        rows: list[StatisticData],
+    ) -> None:
         if not rows:
             return
         async_add_external_statistics(
@@ -175,14 +192,23 @@ def _import_statistics(hass: HomeAssistant, vin: str, trips: list[dict[str, Any]
         )
 
     _push("trip_distance", "Trip distance", "km", "distance", _to_rows(dist_buckets))
-    _push("trip_fuel_consumed", "Trip fuel consumed", "L", "volume", _to_rows(fuel_buckets))
-    _push("trip_ev_distance", "Trip EV distance", "km", "distance", _to_rows(ev_buckets))
+    _push(
+        "trip_fuel_consumed",
+        "Trip fuel consumed",
+        "L",
+        "volume",
+        _to_rows(fuel_buckets),
+    )
+    _push(
+        "trip_ev_distance", "Trip EV distance", "km", "distance", _to_rows(ev_buckets)
+    )
     _push("trip_duration_min", "Trip duration", "min", None, _to_rows(dur_buckets))
 
 
 # ---------------------------------------------------------------------------
 # Coordinator
 # ---------------------------------------------------------------------------
+
 
 class TripStatisticsCoordinator(DataUpdateCoordinator[None]):
     """Fetches Toyota trip history and imports as HA long-term statistics."""
@@ -211,9 +237,11 @@ class TripStatisticsCoordinator(DataUpdateCoordinator[None]):
                 continue
             try:
                 await self._sync_vehicle(vehicle)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 _LOGGER.warning(
-                    "Trip statistics sync failed for VIN ...%s", vehicle.vin[-6:], exc_info=True
+                    "Trip statistics sync failed for VIN ...%s",
+                    vehicle.vin[-6:],
+                    exc_info=True,
                 )
 
     async def _sync_vehicle(self, vehicle: Any) -> None:
@@ -253,7 +281,9 @@ class TripStatisticsCoordinator(DataUpdateCoordinator[None]):
             if data["trips"]:
                 _LOGGER.debug(
                     "Trip statistics: importing %d total trips for VIN ...%s (%d new)",
-                    len(data["trips"]), vin[-6:], added,
+                    len(data["trips"]),
+                    vin[-6:],
+                    added,
                 )
                 _import_statistics(self.hass, vin, data["trips"])
             data["statistics_version"] = _STATISTICS_VERSION
@@ -270,19 +300,27 @@ class TripStatisticsCoordinator(DataUpdateCoordinator[None]):
 
         while empty_streak < _MAX_EMPTY_MONTHS:
             if month.year < today.year - _MAX_YEARS_BACK:
-                _LOGGER.debug("Trip backfill: reached %d-year limit, stopping", _MAX_YEARS_BACK)
+                _LOGGER.debug(
+                    "Trip backfill: reached %d-year limit, stopping", _MAX_YEARS_BACK
+                )
                 break
 
             _LOGGER.debug(
                 "Trip backfill: fetching %d-%02d for VIN ...%s",
-                month.year, month.month, vehicle.vin[-6:],
+                month.year,
+                month.month,
+                vehicle.vin[-6:],
             )
             try:
-                raw = await vehicle.get_trips(month, _month_end(month), full_route=False)
+                raw = await vehicle.get_trips(
+                    month, _month_end(month), full_route=False
+                )
                 trips = [_trip_to_dict(t) for t in (raw or [])]
             except Exception:  # noqa: BLE001
                 _LOGGER.warning(
-                    "Trip backfill: API error for %d-%02d, skipping month", month.year, month.month
+                    "Trip backfill: API error for %d-%02d, skipping month",
+                    month.year,
+                    month.month,
                 )
                 trips = []
 
@@ -296,6 +334,8 @@ class TripStatisticsCoordinator(DataUpdateCoordinator[None]):
             await asyncio.sleep(_INTER_CALL_DELAY)
 
         _LOGGER.info(
-            "Trip backfill complete: %d trips for VIN ...%s", len(all_trips), vehicle.vin[-6:]
+            "Trip backfill complete: %d trips for VIN ...%s",
+            len(all_trips),
+            vehicle.vin[-6:],
         )
         return all_trips

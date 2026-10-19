@@ -21,6 +21,10 @@
   - [Overview](#overview)
   - [Binary sensor(s)](#binary-sensor-s-)
   - [Device tracker(s)](#device-tracker-s-)
+  - [Lock(s)](#lock-s-)
+  - [Climate](#climate)
+  - [Select(s)](#select-s-)
+  - [Switch(es)](#switch-es-)
   - [Sensor(s)](#sensor-s-)
   - [Button(s)](#button-s-)
   - [Service(s)](#service-s-)
@@ -66,6 +70,10 @@ See [here](https://github.com/widewing/ha-toyota-na) for North America.
 - Fuel, battery and odometer information
 - Current day, week, month and year statistics.
 - Door and door lock sensors, including hood and trunk sensor.
+- Remote door lock/unlock.
+- Remote climate control (start/stop, target temperature, front/rear
+  defrost, seat-heater levels, steering-wheel heater).
+- Recent trips (rolling per-vehicle cache with route data).
 - Diagnostic sensors for fetch health and cache freshness.
 - Smart status refresh: wake the vehicle on demand or automatically when it
   has just stopped, mimicking the Toyota app's two-stage protocol so that
@@ -75,12 +83,13 @@ See [here](https://github.com/widewing/ha-toyota-na) for North America.
 
 ### Binary sensor(s)
 
-| <div style="width:250px">Name</div>      | Description                                           |
-| ---------------------------------------- | ----------------------------------------------------- |
-| `binary_sensor.<you_car_alias>_hood`     | If the hood is open of not.                           |
-| `binary_sensor.<you_car_alias>_*_door`   | Door sensors, one is created for each door and trunk. |
-| `binary_sensor.<you_car_alias>_*_lock`   | Lock sensors, one is created for each door and trunk. |
-| `binary_sensor.<you_car_alias>_*_window` | Window sensors, one is created for window.            |
+| <div style="width:250px">Name</div>      | Description                                                                                                                                                                                                                                                                                           |
+| ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `binary_sensor.<you_car_alias>_hood`     | If the hood is open of not.                                                                                                                                                                                                                                                                           |
+| `binary_sensor.<you_car_alias>_*_door`   | Door sensors, one is created for each door and trunk.                                                                                                                                                                                                                                                 |
+| `binary_sensor.<you_car_alias>_*_lock`   | Lock sensors, one is created for each door and trunk.                                                                                                                                                                                                                                                 |
+| `binary_sensor.<you_car_alias>_*_window` | Window sensors, one is created for window.                                                                                                                                                                                                                                                            |
+| `binary_sensor.<you_car_alias>_driving`  | Best-effort driving/parked status, inferred from odometer changes between poll cycles. **Not a live GPS/ignition signal** - it can lag by up to your configured polling interval (default 6 minutes; see `polling_interval_minutes`). Reads `unknown` until the odometer has been read at least once. |
 
 When the underlying vehicle status payload is missing a field (cold cache
 on first start, vehicle that does not report that field), these sensors
@@ -92,6 +101,81 @@ read as `unknown` rather than falsely reporting `open` / `unlocked`.
 | ----------------------------------- | ----------------------------------- |
 | `device_tracker.<you_car_alias>`    | Shows you last parking information. |
 
+### Lock(s)
+
+| <div style="width:250px">Name</div> | Description                                                                                          |
+| ----------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `lock.<you_car_alias>_door_lock`    | Remote lock/unlock for all doors. Only created for vehicles that report door lock/unlock capability. |
+
+The entity shows `assumed_state` immediately after a command (optimistic),
+then reconciles against the car's next reported lock telemetry so a
+rejected command (e.g. car unlocked with a key inside) doesn't silently
+show as locked.
+
+### Climate
+
+| <div style="width:250px">Name</div> | Description                                                                                           |
+| ----------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `climate.<you_car_alias>_climate`   | Remote climate control. Only created for vehicles that report climate/remote-engine-start capability. |
+
+Supports `off`/`heat_cool` HVAC modes, target temperature (18-29 °C), and a
+preset mode for the front/rear defroster (`none` / `front_defrost` /
+`rear_defrost` / `both_defrost`). Per-seat heater level and steering-wheel
+heater state are surfaced as `extra_state_attributes` here too, but are
+independently controllable via the `select.*_seat_heater_*` and
+`switch.*_steering_wheel_heater` entities below.
+
+Toyota's remote API has no settings-only write - starting climate, changing
+a seat-heater level, or toggling the steering-wheel heater all send the
+same `POST /v2/remote/climate-control` "start" command with the full
+desired body (matching the MyToyota app's own behavior).
+
+> [!WARNING]
+> Toyota enforces a strict per-ignition-cycle quota on remote climate
+> starts: a maximum of **2 starts, or 20 cumulative minutes**, between two
+> physical ignition (READY mode) cycles. Every climate "start" - whether
+> from the climate entity, a seat-heater select, or the steering-wheel
+> heater switch - consumes one unit of that quota. Toggling several of
+> these individually within a short time (e.g. a scene or a few quick
+> dashboard taps) can exhaust the quota within seconds and lock out remote
+> climate control until the car is physically started. Use the
+> `toyota.start_climate` service (see [Service(s)](#services)) to set
+> temperature, defrost, steering heater and seat heaters together in a
+> single call - one call, one quota unit, regardless of how many settings
+> you change.
+
+### Select(s)
+
+| <div style="width:250px">Name</div>                 | Description                                                  |
+| --------------------------------------------------- | ------------------------------------------------------------ |
+| `select.<you_car_alias>_seat_heater_driver`         | Driver seat heater level: `off` / `low` / `medium` / `high`. |
+| `select.<you_car_alias>_seat_heater_passenger`      | Front passenger seat heater level.                           |
+| `select.<you_car_alias>_seat_heater_rear_driver`    | Rear driver-side seat heater level.                          |
+| `select.<you_car_alias>_seat_heater_rear_passenger` | Rear passenger-side seat heater level.                       |
+
+Only the seats your vehicle actually reports get an entity - a car without
+rear seat heaters won't show those two. Picking a level (re)starts remote
+climate control, since Toyota's API has no way to change it independently.
+See the [climate quota warning](#climate) above - prefer
+`toyota.start_climate` when setting multiple seat heaters (and/or the
+steering heater, defrost, temperature) at once.
+
+### Switch(es)
+
+| <div style="width:250px">Name</div>            | Description                                                                                                            |
+| ---------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `switch.<you_car_alias>_steering_wheel_heater` | On/off control for the steering-wheel heater. Only created if your vehicle reports it.                                 |
+| `switch.<you_car_alias>_hazard_lights`         | Remote on/off control for the hazard lights (flashers). Only created for vehicles that report hazard-light capability. |
+
+Same caveat as the seat-heater selects: toggling the steering-wheel heater
+(re)starts remote climate control. See the
+[climate quota warning](#climate) above.
+
+The hazard-lights switch has no telemetry to confirm the vehicle's actual
+state - Toyota's remote API doesn't report it - so it always shows
+`assumed_state` and simply reflects the last command sent, resetting to
+"off" whenever Home Assistant restarts or the entity is reloaded.
+
 ### Sensor(s)
 
 | <div style="width:250px">Name</div>                  | Description                                                                                                                                   |
@@ -101,6 +185,7 @@ read as `unknown` rather than falsely reporting `open` / `unlocked`.
 | `sensor.<you_car_alias>_fuel_level`                  | Fuel level information.                                                                                                                       |
 | `sensor.<you_car_alias>_fuel_range`                  | Fuel range information.                                                                                                                       |
 | `sensor.<you_car_alias>_battery_level`               | Battery level information.                                                                                                                    |
+| `sensor.<you_car_alias>_phev_usable_battery_level`   | Usable-for-EV-driving battery level (plug-in hybrids only); separate from `battery_level`, which may report a higher, non-usable value.       |
 | `sensor.<you_car_alias>_battery_range`               | Battery range information.                                                                                                                    |
 | `sensor.<you_car_alias>_battery_range_ac`            | Battery range information when AC is on.                                                                                                      |
 | `sensor.<you_car_alias>_total_range`                 | Information about combined fuel and battery range.                                                                                            |
@@ -110,35 +195,69 @@ read as `unknown` rather than falsely reporting `open` / `unlocked`.
 | `sensor.<you_car_alias>_current_week_stats`          | Statistics for current week.                                                                                                                  |
 | `sensor.<you_car_alias>_current_month_stats`         | Statistics for current month.                                                                                                                 |
 | `sensor.<you_car_alias>_current_year_stats`          | Statistics for current year.                                                                                                                  |
+| `sensor.<you_car_alias>_last_service`                | Date of the vehicle's last service; attributes include full service history detail (operations, notes, dealer).                               |
+| `sensor.<you_car_alias>_notifications`               | Number of Toyota app notifications; attributes include the most recent ones (masked VIN).                                                     |
+| `sensor.<you_car_alias>_recent_trips`                | Rolling cache of the most recent trips (see [Recent trips](#configuration) option); attributes include per-trip data with optional route.     |
+| `sensor.<you_car_alias>_last_trip_score`             | Overall driving score of the most recently cached trip.                                                                                       |
+| `sensor.<you_car_alias>_cabin_temperature`           | Current cabin temperature, from climate status.                                                                                               |
+| `sensor.<you_car_alias>_warning_lights`              | Number of active dashboard warning lights, with detail attributes.                                                                            |
+| `sensor.<you_car_alias>_last_service_detail`         | Date of the most recent service record; attributes include the full service history list.                                                     |
+| `sensor.<you_car_alias>_average_speed_week`          | Average speed from the current week's trip summary.                                                                                           |
 | `sensor.<you_car_alias>_last_successful_fetch`       | Diagnostic: timestamp of the last successful refresh.                                                                                         |
-| `sensor.<you_car_alias>_last_error`                  | Diagnostic: timestamp of the last refresh error.                                                                                              |
-| `sensor.<you_car_alias>_last_error_code`             | Diagnostic: HTTP status or exception class of the last error.                                                                                 |
+| `sensor.<you_car_alias>_last_refresh_error`          | Diagnostic: timestamp of the last error refreshing data from Toyota (HTTP/network - not a vehicle fault).                                     |
+| `sensor.<you_car_alias>_last_refresh_error_code`     | Diagnostic: HTTP status or exception class of the last refresh error; reads `none` while no error has occurred yet.                           |
 | `sensor.<you_car_alias>_status_last_reported_by_car` | Diagnostic: `occurrence_date` of the most recent `/v1/global/remote/status` payload (i.e. when the car last transmitted its lock/door state). |
 | `sensor.<you_car_alias>_status_refresh_state`        | Diagnostic: smart-refresh state (`active` / `soft_disabled_unreachable` / `hard_disabled_auto` / `hard_disabled_user`).                       |
 
 \* _Possible charging states_: `Charge complete` | `Charging` | `Not connected` | `Plugged in`
 
+Some sensors depend on your car model/year and Toyota account capabilities
+and may not appear for every vehicle (e.g. `cabin_temperature` needs climate
+status support).
+
 ### Button(s)
 
-| <div style="width:250px">Name</div>             | Description                                                                        |
-| ----------------------------------------------- | ---------------------------------------------------------------------------------- |
-| `button.<you_car_alias>_refresh_vehicle_status` | One-tap wake. Wraps `toyota.refresh_vehicle_status` for the corresponding vehicle. |
+| <div style="width:250px">Name</div>                       | Description                                                                                            |
+| --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `button.<you_car_alias>_refresh_vehicle_status`           | One-tap wake. Wraps `toyota.refresh_vehicle_status` for the corresponding vehicle.                     |
+| `button.<you_car_alias>_refresh_recent_trips`             | Wraps `toyota.refresh_recent_trips` (fetches `max_recent_trips`, or 5 if disabled/unset).              |
+| `button.<you_car_alias>_refresh_electric_realtime_status` | Wraps `toyota.refresh_electric_realtime_status`. Only created for EV/PHEV vehicles.                    |
+| `button.<you_car_alias>_sound_buzzer`                     | Sends the remote buzzer/horn-warning command. Only created for vehicles that report buzzer capability. |
 
 ### Service(s)
 
-| Service                         | Description                                                                                                                  |
-| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| `toyota.refresh_vehicle_status` | Wakes the vehicle's cellular modem and fetches a fresh door / lock / window / hood payload. Targets one or more `device_id`. |
+| Service                                   | Description                                                                                                                                                            |
+| ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `toyota.refresh_vehicle_status`           | Wakes the vehicle's cellular modem and fetches a fresh door / lock / window / hood payload. Targets one or more `device_id`.                                           |
+| `toyota.refresh_recent_trips`             | Fetches the most recent trips (with route data) and replaces the `recent_trips` sensor's cache.                                                                        |
+| `toyota.refresh_electric_realtime_status` | Wakes the vehicle to force a fresh read of the EV realtime status (battery level, charging state, range).                                                              |
+| `toyota.start_climate`                    | Sends temperature, defrost, steering-wheel heater and/or seat-heater levels as **one** consolidated climate-control start - see the [climate quota warning](#climate). |
+| `toyota.get_trip_route`                   | Read-only: returns the cached GPS route polyline for a single cached trip, by trip id.                                                                                 |
 
 Service fields:
 
-| Field             | Default | Description                                                                      |
-| ----------------- | ------- | -------------------------------------------------------------------------------- |
-| `timeout_seconds` | `60`    | How long to wait for the car to transmit fresh data before returning (10 - 180). |
+| Service                         | Field                                                                                                                                                                                            | Default | Description                                                                                                        |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------- | ------------------------------------------------------------------------------------------------------------------ |
+| `toyota.refresh_vehicle_status` | `timeout_seconds`                                                                                                                                                                                | `60`    | How long to wait for the car to transmit fresh data before returning (10 - 180).                                   |
+| `toyota.refresh_recent_trips`   | `limit`                                                                                                                                                                                          | -       | How many recent trips to fetch (1 - 50, required). Replaces the entire cache.                                      |
+| `toyota.start_climate`          | `temperature`, `front_defroster`, `rear_defogger`, `steering_heater`, `seat_heater_driver`, `seat_heater_passenger`, `seat_heater_rear_driver`, `seat_heater_rear_passenger`, `duration_minutes` | -       | All optional; any field left unset keeps the vehicle's last-read value. See below.                                 |
+| `toyota.get_trip_route`         | `trip_id`                                                                                                                                                                                        | -       | UUID of the cached trip whose route to return (required). Match the `id` field on an item in the sensor's `trips`. |
 
-Use sparingly: each call uses a small amount of cellular airtime and 12 V
-battery. For routine polling, the integration's smart strategy already
-picks the right moments (see below).
+`toyota.start_climate` fields, in detail:
+
+- `temperature` - target cabin temperature (18-29 °C).
+- `front_defroster` / `rear_defogger` / `steering_heater` - on/off booleans.
+- `seat_heater_driver` / `seat_heater_passenger` / `seat_heater_rear_driver` /
+  `seat_heater_rear_passenger` - `off` / `heater` / `ventilation` (the modes
+  Toyota's API accepts; `ventilation` needs ventilated seats). The legacy
+  levels `low` / `medium` / `high` are still accepted and sent as `heater`.
+- `duration_minutes` - how many minutes remote climate should run for
+  (1 - 20); leave unset to use Toyota's default duration.
+
+Use sparingly: `refresh_vehicle_status` and `refresh_electric_realtime_status`
+each use a small amount of cellular airtime and 12 V battery. For routine
+polling, the integration's smart strategy already picks the right moments
+(see below).
 
 ### Smart status refresh
 
@@ -203,6 +322,7 @@ All values will show `None` if no data is available for the period.
 | `Average_speed`         | The average speed in the respective period (can be km/h or mph).                |
 | `Countries`             | The countries travelled through in the respective period.                       |
 | `Duration`              | The total driving time in the respective period.                                |
+| `Hybrid_score`          | Toyota's eco-driving/hybrid score (0-100) for the respective period.            |
 | `Total_fuel_consumed`   | The total fuel consumption in the respective period (can be litres or gallons). |
 | `Average_fuel_consumed` | The average fuel consumption in the respective period (can be l/100km or mpg).  |
 | `EV_distance`           | The driving distiance in EV mode in the respective period .                     |
@@ -279,15 +399,35 @@ After setup, options can be tuned per integration entry from
 **Settings → Devices & Services → Toyota Connected Services → Configure**.
 Defaults are tuned for a typical daily-driven car.
 
-| Option                                             | Default | Range   | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| -------------------------------------------------- | ------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Polling interval (minutes)**                     | 6       | 5 - 60  | How often the integration polls Toyota for fresh data. Lower values may hit rate limits.                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| **Retain last good data on transient failures**    | off     | toggle  | When a refresh fails (HTTP 429, timeout, connection error), keep the last successful per-vehicle data in place instead of flipping to `unavailable`. The diagnostic sensors above still surface the underlying failure.                                                                                                                                                                                                                                                                                   |
-| **Refresh vehicle status remotely**                | on      | toggle  | Master switch for the smart status refresh feature. Scope is only the `/v1/global/remote/status` endpoint (door / window / lock / hood); other data is fetched every cycle regardless. Disable for vehicles whose Toyota account does not support `/refresh-status`; the integration also auto-disables this for you when it detects unsupported responses. **When this option is OFF, the four options below (idle wake, failed-wake threshold, status cache age, wake POSTs per stop) have no effect.** |
-| **Wake idle vehicle every N hours (0 = disabled)** | 0       | 0 - 72  | Wake the car periodically even if it has not moved. Useful for cars that sit unused for days where you still want fresh lock state. 0 disables the feature; 1-72 fires a wake POST every N hours. Off by default to spare 12 V battery. The wake only refreshes the `/v1/global/remote/status` endpoint (door / window / lock / hood); other data is fetched every cycle regardless.                                                                                                                      |
-| **Mark unreachable after N failed wakes**          | 3       | 1 - 10  | A vehicle that fails to respond to this many consecutive wake POSTs is marked unreachable per-VIN. Auto-clears on any sign of life from the car.                                                                                                                                                                                                                                                                                                                                                          |
-| **Refresh status cache if older**                  | 30      | 5 - 180 | Maximum acceptable age of the cached `/status` data before issuing a fresh GET. Controls only the `/v1/global/remote/status` endpoint (door / window / lock / hood). Other data (odometer, fuel, location, etc.) is fetched every cycle regardless.                                                                                                                                                                                                                                                       |
-| **Wake POSTs per stop event**                      | 2       | 1 - 5   | Number of wake POSTs fired when a stop event is detected, one per coordinator cycle. 1 = single POST. 2 = an additional POST on the next cycle, which typically catches state the user changes shortly after stopping (locking the doors, opening the trunk) - those events trigger fresh modem reports that the second POST's poll loop picks up. Higher rarely helps and burns 12 V battery.                                                                                                            |
+| Option                                             | Default | Range    | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| -------------------------------------------------- | ------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Polling interval (minutes)**                     | 6       | 0 - 1440 | How often the integration polls Toyota for fresh data. Lower values may hit rate limits. 0 disables automatic polling entirely (data still updates on manual refresh via the button/service).                                                                                                                                                                                                                                                                                                             |
+| **Recent trips to keep in cache (0 = disabled)**   | 1       | 0 - 20   | Populates a per-vehicle `recent_trips` sensor with the last N trips (route waypoints + per-trip stats), suitable for journey-viewer custom cards. 0 disables auto-fetch entirely (no extra API calls); 1-20 (default 1) enables auto-fetch on stop events, and the cache survives an HA restart. The `toyota.refresh_recent_trips` service and the "Refresh recent trips" button work regardless of this setting.                                                                                         |
+| **Retain last good data on transient failures**    | off     | toggle   | When a refresh fails (HTTP 429, timeout, connection error), keep the last successful per-vehicle data in place instead of flipping to `unavailable`. The diagnostic sensors above still surface the underlying failure.                                                                                                                                                                                                                                                                                   |
+| **Refresh vehicle status remotely**                | on      | toggle   | Master switch for the smart status refresh feature. Scope is only the `/v1/global/remote/status` endpoint (door / window / lock / hood); other data is fetched every cycle regardless. Disable for vehicles whose Toyota account does not support `/refresh-status`; the integration also auto-disables this for you when it detects unsupported responses. **When this option is OFF, the four options below (idle wake, failed-wake threshold, status cache age, wake POSTs per stop) have no effect.** |
+| **Wake idle vehicle every N hours (0 = disabled)** | 0       | 0 - 72   | Wake the car periodically even if it has not moved. Useful for cars that sit unused for days where you still want fresh lock state. 0 disables the feature; 1-72 fires a wake POST every N hours. Off by default to spare 12 V battery. The wake only refreshes the `/v1/global/remote/status` endpoint (door / window / lock / hood); other data is fetched every cycle regardless.                                                                                                                      |
+| **Mark unreachable after N failed wakes**          | 3       | 1 - 10   | A vehicle that fails to respond to this many consecutive wake POSTs is marked unreachable per-VIN. Auto-clears on any sign of life from the car.                                                                                                                                                                                                                                                                                                                                                          |
+| **Refresh status cache if older**                  | 30      | 5 - 180  | Maximum acceptable age of the cached `/status` data before issuing a fresh GET. Controls only the `/v1/global/remote/status` endpoint (door / window / lock / hood). Other data (odometer, fuel, location, etc.) is fetched every cycle regardless.                                                                                                                                                                                                                                                       |
+| **Wake POSTs per stop event**                      | 2       | 1 - 5    | Number of wake POSTs fired when a stop event is detected, one per coordinator cycle. 1 = single POST. 2 = an additional POST on the next cycle, which typically catches state the user changes shortly after stopping (locking the doors, opening the trunk) - those events trigger fresh modem reports that the second POST's poll loop picks up. Higher rarely helps and burns 12 V battery.                                                                                                            |
+
+#### ⚠️ 12 V battery drain
+
+Every poll and every "wake" POST asks the car's telematics module to talk to Toyota's
+servers, which briefly draws on the 12 V starter battery. Some owners — especially of
+hybrids without a full alternator-based charging path, or vehicles that already sit
+unused for long stretches — have reported a nearly-depleted 12 V battery after leaving
+the integration on its defaults for several days (see
+[#229](https://github.com/pytoyoda/ha_toyota/issues/229)). If that applies to you:
+
+- Raise **Polling interval (minutes)** instead of lowering it.
+- Leave **Wake idle vehicle every N hours** at `0` (disabled) unless you specifically
+  need fresh lock/door state while the car is unused for days.
+- Keep **Wake POSTs per stop event** at its default of `2`; higher rarely helps and
+  only adds extra wake-ups.
+
+This does not replace addressing a car with a genuinely weak 12 V battery (check with
+your dealer), but it minimizes how much the integration itself contributes to the
+drain.
 
 ## Contribution
 

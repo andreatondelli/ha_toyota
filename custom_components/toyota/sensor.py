@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import date
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from homeassistant.components.sensor import (
@@ -18,10 +19,14 @@ from homeassistant.helpers.entity import EntityCategory
 
 from .const import DOMAIN
 from .entity import ToyotaBaseEntity
+from .sensor_extra import _CLASSES as _EXTRA_SENSOR_CLASSES
+from .sensor_extra import CAPABILITY_CHECKS as _EXTRA_SENSOR_CAPABILITY_CHECKS
+from .sensor_extra import DESCRIPTIONS as _EXTRA_SENSOR_DESCRIPTIONS
 from .utils import (
     charging_status_key,
     format_statistics_attributes,
     format_vin_sensor_attributes,
+    mask_string,
     round_number,
     td_to_hoursminutes,
 )
@@ -34,11 +39,17 @@ if TYPE_CHECKING:
     from homeassistant.helpers.entity_platform import AddEntitiesCallback
     from homeassistant.helpers.typing import StateType
     from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+    from pytoyoda.models.service_history import ServiceHistory
     from pytoyoda.models.vehicle import Vehicle
 
     from . import StatisticsData, VehicleData
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _always_capable(vehicle: Vehicle) -> bool:  # noqa : ARG001
+    """Default capability check: no gate, always create the sensor."""
+    return True
 
 
 def get_vehicle_capability(
@@ -65,6 +76,12 @@ def get_vehicle_capability(
         )
     except Exception:  # pylint: disable=W0718 # noqa : BLE001
         return default
+
+
+# Plug-in hybrids report the same electric_status data (battery level/range,
+# charging status) as full EVs whenever econnect_vehicle_status_capable is
+# missing/false, so they need the same fallback (see ha_toyota#434).
+ELECTRIC_STATUS_VEHICLE_TYPES = frozenset({"electric", "plug_in_hybrid"})
 
 
 class ToyotaSensorEntityDescription(SensorEntityDescription, frozen_or_thawed=True):
@@ -174,6 +191,23 @@ BATTERY_RANGE_AC_ENTITY_DESCRIPTION = ToyotaSensorEntityDescription(
     suggested_display_precision=0,
     attributes_fn=lambda vehicle: None,  # noqa : ARG005
 )
+PHEV_USABLE_BATTERY_LEVEL_ENTITY_DESCRIPTION = ToyotaSensorEntityDescription(
+    key="phev_usable_battery_level",
+    translation_key="phev_usable_battery_level",
+    icon="mdi:car-electric",
+    device_class=SensorDeviceClass.BATTERY,
+    state_class=SensorStateClass.MEASUREMENT,
+    # Only reported via electric_status (not dashboard.battery_level, which
+    # for PHEVs reflects the higher, non-usable-for-EV-driving level) - see
+    # ha_toyota#437.
+    value_fn=lambda vehicle: (
+        None
+        if vehicle.electric_status is None
+        else round_number(vehicle.electric_status.phev_usable_battery_level)
+    ),
+    suggested_display_precision=0,
+    attributes_fn=lambda vehicle: None,  # noqa : ARG005
+)
 TOTAL_RANGE_ENTITY_DESCRIPTION = ToyotaSensorEntityDescription(
     key="total_range",
     translation_key="total_range",
@@ -253,7 +287,8 @@ REMAINING_CHARGE_TIME_ENTITY_DESCRIPTION = ToyotaSensorEntityDescription(
     attributes_fn=lambda vehicle: None,  # noqa : ARG005
 )
 
-def _format_last_trip_attributes(vehicle: "Vehicle") -> dict[str, Any] | None:
+
+def _format_last_trip_attributes(vehicle: Vehicle) -> dict[str, Any] | None:
     trip = vehicle.last_trip
     if trip is None:
         return None
@@ -286,11 +321,137 @@ LAST_TRIP_ENTITY_DESCRIPTION = ToyotaSensorEntityDescription(
     state_class=SensorStateClass.MEASUREMENT,
     suggested_display_precision=1,
     value_fn=lambda vehicle: (
-        None if vehicle.last_trip is None else round_number(vehicle.last_trip.distance, 1)
+        None
+        if vehicle.last_trip is None
+        else round_number(vehicle.last_trip.distance, 1)
     ),
     attributes_fn=_format_last_trip_attributes,
 )
 
+
+def _service_recency_key(record: ServiceHistory) -> tuple[date, str]:
+    """Sort key for the newest service record, tolerating null fields."""
+    return (record.service_date or date.min, record.service_category or "")
+
+
+def _latest_service(vehicle: Vehicle) -> ServiceHistory | None:
+    """The newest service record, or None until history reports.
+
+    Not pytoyoda's ``get_latest_service_history()``: that raises ValueError on
+    an empty history list and TypeError when a record's service_date or
+    service_category is null (its max() key compares None against date/str).
+    """
+    history = vehicle.service_history
+    if not history:
+        return None
+    return max(history, key=_service_recency_key)
+
+
+def _last_service_state(vehicle: Vehicle) -> date | None:
+    """State for the last-service sensor: the newest record's service date."""
+    latest = _latest_service(vehicle)
+    return latest.service_date if latest else None
+
+
+def _last_service_attributes(vehicle: Vehicle) -> dict[str, Any] | None:
+    """Attributes for the last-service sensor; None until history reports."""
+    latest = _latest_service(vehicle)
+    if latest is None:
+        return None
+    return {
+        "odometer": latest.odometer,
+        "service_category": latest.service_category,
+        "service_provider": latest.service_provider,
+        "customer_created_record": latest.customer_created_record,
+        "service_count": len(vehicle.service_history),
+    }
+
+
+LAST_SERVICE_ENTITY_DESCRIPTION = ToyotaSensorEntityDescription(
+    key="last_service",
+    translation_key="last_service",
+    icon="mdi:wrench-clock",
+    entity_category=EntityCategory.DIAGNOSTIC,
+    device_class=SensorDeviceClass.DATE,
+    state_class=None,
+    value_fn=_last_service_state,
+    attributes_fn=_last_service_attributes,
+)
+
+# How many recent notifications to expose as sensor attributes.
+NOTIFICATION_ATTRIBUTE_LIMIT = 5
+
+
+def _vehicle_notifications(vehicle: Vehicle) -> list[Any] | None:
+    """The vehicle's notifications, or None when unavailable.
+
+    pytoyoda's ``notifications`` property iterates response payload pages the
+    endpoint model allows to be null (``payload`` and per-page
+    ``notifications``), which raises TypeError on zero-notification accounts —
+    treat that as not-reported.
+    """
+    try:
+        return vehicle.notifications
+    except TypeError:
+        return None
+
+
+def _notification_recency(notification: Any) -> float:  # noqa: ANN401
+    """Sort key for newest-first, safe for null and mixed-tz datetimes."""
+    stamp = notification.date
+    # Normally a datetime; guard the rare case where the wrapper yields a plain
+    # date or a string (neither has .timestamp()) so sorting can't raise.
+    return stamp.timestamp() if hasattr(stamp, "timestamp") else float("-inf")
+
+
+def _mask_vin_in_message(message: str | None, vin: str | None) -> str | None:
+    """Mask the vehicle's VIN inside a notification message, if present."""
+    if message and vin:
+        return message.replace(vin, mask_string(vin))
+    return message
+
+
+def _notification_attributes(vehicle: Vehicle) -> dict[str, Any] | None:
+    """The most recent notifications; None until the endpoint reports."""
+    notifications = _vehicle_notifications(vehicle)
+    if notifications is None:
+        return None
+    recent = sorted(notifications, key=_notification_recency, reverse=True)[
+        :NOTIFICATION_ATTRIBUTE_LIMIT
+    ]
+    return {
+        "latest": [
+            {
+                "date": n.date,
+                "category": n.category,
+                "type": n.type,
+                "message": _mask_vin_in_message(n.message, vehicle.vin),
+                # The wrapper only exposes the read *timestamp*; the API's
+                # separate isRead flag can be set without it. getattr guards a
+                # None/absent _data (e.g. a mock or a sparse payload).
+                "read": n.read is not None
+                or bool(getattr(getattr(n, "_data", None), "is_read", False)),
+            }
+            for n in recent
+        ],
+    }
+
+
+def _notification_count(vehicle: Vehicle) -> int | None:
+    """State for the notifications sensor: how many the API returns."""
+    notifications = _vehicle_notifications(vehicle)
+    return None if notifications is None else len(notifications)
+
+
+NOTIFICATIONS_ENTITY_DESCRIPTION = ToyotaSensorEntityDescription(
+    key="notifications",
+    translation_key="notifications",
+    icon="mdi:bell-outline",
+    entity_category=EntityCategory.DIAGNOSTIC,
+    state_class=SensorStateClass.MEASUREMENT,
+    value_fn=_notification_count,
+    attributes_fn=_notification_attributes,
+)
 
 STATISTICS_ENTITY_DESCRIPTIONS_DAILY = ToyotaStatisticsSensorEntityDescription(
     key="current_day_statistics",
@@ -365,18 +526,28 @@ def create_sensor_configurations(metric_values: bool) -> list[dict[str, Any]]:  
         },
         {
             "description": FUEL_LEVEL_ENTITY_DESCRIPTION,
+            # Toyota's registry has been observed reporting
+            # fuel_level_available=False for brand-new model-year vehicles
+            # (see ha_toyota#322 - RAV4 2026) even though the vehicle
+            # obviously has a fuel tank and the MyToyota app shows the
+            # value correctly. Mirrors the electric/climate capability
+            # widening pattern (ha_toyota#300, ha_toyota#302): any
+            # definitively non-electric vehicle type is a strong enough
+            # signal on its own, the flag no longer needs to gate it.
             "capability_check": lambda v: (
                 get_vehicle_capability(v, "fuel_level_available")
-                and v.type != "electric"
+                or v.type != "electric"
             ),
             "native_unit": PERCENTAGE,
             "suggested_unit": None,
         },
         {
             "description": FUEL_RANGE_ENTITY_DESCRIPTION,
+            # See FUEL_LEVEL_ENTITY_DESCRIPTION above - fuel_range_available
+            # has the same false-negative-on-new-vehicles failure mode.
             "capability_check": lambda v: (
                 get_vehicle_capability(v, "fuel_range_available")
-                and v.type != "electric"
+                or v.type != "electric"
             ),
             "native_unit": get_length_unit(metric_values),
             "suggested_unit": get_length_unit(metric_values),
@@ -385,7 +556,7 @@ def create_sensor_configurations(metric_values: bool) -> list[dict[str, Any]]:  
             "description": BATTERY_LEVEL_ENTITY_DESCRIPTION,
             "capability_check": lambda v: (
                 get_vehicle_capability(v, "econnect_vehicle_status_capable")
-                or v.type == "electric"
+                or v.type in ELECTRIC_STATUS_VEHICLE_TYPES
             ),
             "native_unit": PERCENTAGE,
             "suggested_unit": None,
@@ -394,7 +565,7 @@ def create_sensor_configurations(metric_values: bool) -> list[dict[str, Any]]:  
             "description": BATTERY_RANGE_ENTITY_DESCRIPTION,
             "capability_check": lambda v: (
                 get_vehicle_capability(v, "econnect_vehicle_status_capable")
-                or v.type == "electric"
+                or v.type in ELECTRIC_STATUS_VEHICLE_TYPES
             ),
             "native_unit": get_length_unit(metric_values),
             "suggested_unit": get_length_unit(metric_values),
@@ -403,10 +574,19 @@ def create_sensor_configurations(metric_values: bool) -> list[dict[str, Any]]:  
             "description": BATTERY_RANGE_AC_ENTITY_DESCRIPTION,
             "capability_check": lambda v: (
                 get_vehicle_capability(v, "econnect_vehicle_status_capable")
-                or v.type == "electric"
+                or v.type in ELECTRIC_STATUS_VEHICLE_TYPES
             ),
             "native_unit": get_length_unit(metric_values),
             "suggested_unit": get_length_unit(metric_values),
+        },
+        {
+            "description": PHEV_USABLE_BATTERY_LEVEL_ENTITY_DESCRIPTION,
+            # Only PHEVs report a distinct usable-for-EV-driving battery
+            # level; full EVs' battery_level already reflects the whole
+            # usable pack, so this sensor would be redundant for them.
+            "capability_check": lambda v: v.type == "plug_in_hybrid",
+            "native_unit": PERCENTAGE,
+            "suggested_unit": None,
         },
         {
             "description": TOTAL_RANGE_ENTITY_DESCRIPTION,
@@ -422,7 +602,7 @@ def create_sensor_configurations(metric_values: bool) -> list[dict[str, Any]]:  
             "description": CHARGING_STATUS_ENTITY_DESCRIPTION,
             "capability_check": lambda v: (
                 get_vehicle_capability(v, "econnect_vehicle_status_capable")
-                or v.type == "electric"
+                or v.type in ELECTRIC_STATUS_VEHICLE_TYPES
             ),
             "native_unit": None,
             "suggested_unit": None,
@@ -431,7 +611,7 @@ def create_sensor_configurations(metric_values: bool) -> list[dict[str, Any]]:  
             "description": REMAINING_CHARGE_TIME_ENTITY_DESCRIPTION,
             "capability_check": lambda v: (
                 get_vehicle_capability(v, "econnect_vehicle_status_capable")
-                or v.type == "electric"
+                or v.type in ELECTRIC_STATUS_VEHICLE_TYPES
             ),
             "native_unit": "min",
             "suggested_unit": "min",
@@ -441,6 +621,26 @@ def create_sensor_configurations(metric_values: bool) -> list[dict[str, Any]]:  
             "capability_check": lambda v: True,  # noqa: ARG005
             "native_unit": get_length_unit(metric_values),
             "suggested_unit": get_length_unit(metric_values),
+        },
+        {
+            "description": LAST_SERVICE_ENTITY_DESCRIPTION,
+            # Mirror pytoyoda's own gate for the service-history endpoint
+            # (features, not extended_capabilities).
+            "capability_check": lambda v: getattr(
+                getattr(v._vehicle_info, "features", False),  # noqa : SLF001
+                "service_history",
+                False,
+            ),
+            "native_unit": None,
+            "suggested_unit": None,
+        },
+        {
+            "description": NOTIFICATIONS_ENTITY_DESCRIPTION,
+            # pytoyoda fetches notifications unconditionally (no capability
+            # flag); an unreported endpoint reads as unknown.
+            "capability_check": lambda v: True,  # noqa : ARG005
+            "native_unit": None,
+            "suggested_unit": None,
         },
         {
             "description": STATISTICS_ENTITY_DESCRIPTIONS_DAILY,
@@ -474,7 +674,7 @@ class ToyotaSensor(ToyotaBaseEntity, SensorEntity):
 
     vehicle: Vehicle
 
-    def __init__(  # noqa: PLR0913
+    def __init__(  # noqa: PLR0913, PLR0917
         self,
         coordinator: DataUpdateCoordinator[list[VehicleData]],
         entry_id: str,
@@ -508,18 +708,29 @@ LAST_SUCCESSFUL_FETCH_ENTITY_DESCRIPTION = SensorEntityDescription(
     device_class=SensorDeviceClass.TIMESTAMP,
     entity_category=EntityCategory.DIAGNOSTIC,
 )
-LAST_ERROR_TIME_ENTITY_DESCRIPTION = SensorEntityDescription(
-    key="last_error_time",
-    translation_key="last_error_time",
-    name="Last error",
+# Named "refresh error", not "vehicle error" or bare "error": this reports
+# HTTP/transport failures talking to Toyota's API (429s, timeouts, auth
+# errors, ...) from the integration's own refresh cycle. It says nothing
+# about the vehicle's own health/DTCs, which "last error" could easily be
+# misread as.
+LAST_REFRESH_ERROR_TIME_ENTITY_DESCRIPTION = SensorEntityDescription(
+    key="last_refresh_error_time",
+    translation_key="last_refresh_error_time",
+    name="Last refresh error",
     icon="mdi:clock-alert-outline",
     device_class=SensorDeviceClass.TIMESTAMP,
     entity_category=EntityCategory.DIAGNOSTIC,
 )
-LAST_ERROR_CODE_ENTITY_DESCRIPTION = SensorEntityDescription(
-    key="last_error_code",
-    translation_key="last_error_code",
-    name="Last error code",
+# State for last_refresh_error_code when no error has occurred yet.
+# last_refresh_error_time can't carry an equivalent - its
+# device_class=TIMESTAMP forces the frontend to render "Unknown" for any
+# non-timestamp value, so only this free-text sibling sensor can say "no
+# error" outright.
+NO_ERROR_CODE = "none"
+LAST_REFRESH_ERROR_CODE_ENTITY_DESCRIPTION = SensorEntityDescription(
+    key="last_refresh_error_code",
+    translation_key="last_refresh_error_code",
+    name="Last refresh error code",
     icon="mdi:alert-outline",
     entity_category=EntityCategory.DIAGNOSTIC,
 )
@@ -550,9 +761,10 @@ STATUS_REFRESH_STATE_ENTITY_DESCRIPTION = SensorEntityDescription(
 class ToyotaCoordinatorStateSensor(ToyotaBaseEntity, SensorEntity):
     """Sensor backed by per-VIN diagnostic dicts on the coordinator.
 
-    Used for observability sensors (last_successful_fetch, last_error_time,
-    last_error_code, status_last_reported, status_refresh_state) that
-    describe the fetch itself or the strategy's state, not the vehicle.
+    Used for observability sensors (last_successful_fetch,
+    last_refresh_error_time, last_refresh_error_code, status_last_reported,
+    status_refresh_state) that describe the fetch itself or the strategy's
+    state, not the vehicle.
 
     Two overrides are in play:
 
@@ -570,12 +782,18 @@ class ToyotaCoordinatorStateSensor(ToyotaBaseEntity, SensorEntity):
        last SUCCESSFUL refresh (where the error fields were None). Reading
        from the per-VIN dicts instead means error info appears as soon as
        it's known, regardless of retain toggle or UpdateFailed.
+
+    Note: last_refresh_error_code reads NO_ERROR_CODE ("none") instead of
+    None when no error has occurred yet, so the entity says something more
+    useful than "Unknown". last_refresh_error_time can't do the same - HA
+    always renders a None state as "Unknown" for a device_class=TIMESTAMP
+    sensor.
     """
 
     _DIAG_KEY_MAP: ClassVar[dict[str, tuple[str, int | None]]] = {
         "last_successful_fetch": ("_diag_last_fetch_per_vin", None),
-        "last_error_time": ("_diag_last_error_per_vin", 0),
-        "last_error_code": ("_diag_last_error_per_vin", 1),
+        "last_refresh_error_time": ("_diag_last_error_per_vin", 0),
+        "last_refresh_error_code": ("_diag_last_error_per_vin", 1),
         "status_last_reported": ("_diag_status_occurrence_per_vin", None),
         "status_refresh_state": ("_diag_status_refresh_state_per_vin", None),
     }
@@ -600,7 +818,7 @@ class ToyotaCoordinatorStateSensor(ToyotaBaseEntity, SensorEntity):
             return None
         value = per_vin.get(vin)
         if value is None:
-            return None
+            return NO_ERROR_CODE if key == "last_refresh_error_code" else None
         return value if tuple_idx is None else value[tuple_idx]
 
 
@@ -609,7 +827,7 @@ class ToyotaStatisticsSensor(ToyotaBaseEntity, SensorEntity):
 
     statistics: StatisticsData
 
-    def __init__(  # noqa: PLR0913
+    def __init__(  # noqa: PLR0913, PLR0917
         self,
         coordinator: DataUpdateCoordinator[list[VehicleData]],
         entry_id: str,
@@ -643,6 +861,106 @@ class ToyotaStatisticsSensor(ToyotaBaseEntity, SensorEntity):
             if data
             else None
         )
+
+
+RECENT_TRIPS_ENTITY_DESCRIPTION = SensorEntityDescription(
+    key="recent_trips",
+    translation_key="recent_trips",
+    icon="mdi:road-variant",
+)
+
+
+class ToyotaRecentTripsSensor(ToyotaBaseEntity, SensorEntity):
+    """Sensor exposing the recent-trips rolling cache for one VIN.
+
+    State: count of trips currently in the cache (0 when disabled or not
+    yet seeded). Attributes:
+
+    - ``trips``: list of trip dicts in journey-viewer-card data contract shape
+    - ``last_trip_label``: human-readable label for the most recent trip
+      (convenience for templates that don't want to parse the array)
+    - ``source``: ``"toyota"`` (cosmetic, for cards that group by source)
+
+    Sensor reads from the manager's cache on every coordinator update.
+    Cache mutations happen during _refresh_one_vehicle (in the coordinator's
+    update path), so the next coordinator-driven sensor refresh sees fresh
+    state automatically.
+    """
+
+    @property
+    def available(self) -> bool:
+        """Available once the manager exists; cache being empty is a valid state."""
+        if not super().available:
+            return False
+        mgr = self.hass.data.get(DOMAIN, {}).get(f"{self._entry_id}_trips_manager")
+        return mgr is not None
+
+    @property
+    def native_value(self) -> StateType:
+        """Number of trips currently cached for this VIN."""
+        mgr = self.hass.data.get(DOMAIN, {}).get(f"{self._entry_id}_trips_manager")
+        if mgr is None:
+            return None
+        vin = getattr(self.vehicle, "vin", None)
+        if not vin:
+            return None
+        return len(mgr.cache.get(vin))
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """Expose cached trip metadata WITHOUT route polylines.
+
+        Each trip dict in the returned ``trips`` list has its ``route``
+        field stripped and replaced with a ``route_point_count`` integer
+        so callers can decide whether to fetch the full route via the
+        ``toyota.get_trip_route`` service. Stripping the route keeps the
+        attribute payload small (~6 KB for 10 trips vs ~640 KB with
+        polylines for a daily-driver) so the HA recorder, state machine,
+        and WebSocket pipeline don't carry per-cycle bulk. Mirrors HA
+        core's 2024.x weather-forecast pattern: state stays small; bulk
+        data fetched on demand.
+
+        The journey-viewer-card lazy-loads route per trip via the
+        service when the user navigates to a trip.
+        """
+        mgr = self.hass.data.get(DOMAIN, {}).get(f"{self._entry_id}_trips_manager")
+        if mgr is None:
+            return None
+        vin = getattr(self.vehicle, "vin", None)
+        if not vin:
+            return None
+        trips = mgr.cache.get(vin)
+        slim_trips = [_strip_route(t) for t in trips]
+        last_trip_label: str | None = None
+        if trips:
+            first = trips[0]
+            stats = first.get("stats") or {}
+            ts = first.get("start_ts") or "?"
+            distance_m = stats.get("distance_m")
+            if isinstance(distance_m, (int, float)):
+                distance_str = f"{distance_m / 1000:.2f} km"
+            else:
+                distance_str = "?"
+            last_trip_label = f"{ts} ({distance_str})"
+        return {
+            "trips": slim_trips,
+            "last_trip_label": last_trip_label,
+            "source": "toyota",
+        }
+
+
+def _strip_route(trip: dict) -> dict:
+    """Return a shallow copy of ``trip`` with ``route`` removed.
+
+    Replaces ``route`` with an integer ``route_point_count`` so callers
+    can decide whether to lazy-load the route via the get_trip_route
+    service. Other fields (id, start/end, stats, behaviours, scores)
+    are passed through unchanged.
+    """
+    route = trip.get("route") or []
+    out = {k: v for k, v in trip.items() if k != "route"}
+    out["route_point_count"] = len(route)
+    return out
 
 
 async def async_setup_entry(
@@ -702,11 +1020,35 @@ async def async_setup_entry(
             )
             for desc in (
                 LAST_SUCCESSFUL_FETCH_ENTITY_DESCRIPTION,
-                LAST_ERROR_TIME_ENTITY_DESCRIPTION,
-                LAST_ERROR_CODE_ENTITY_DESCRIPTION,
+                LAST_REFRESH_ERROR_TIME_ENTITY_DESCRIPTION,
+                LAST_REFRESH_ERROR_CODE_ENTITY_DESCRIPTION,
                 STATUS_LAST_REPORTED_ENTITY_DESCRIPTION,
                 STATUS_REFRESH_STATE_ENTITY_DESCRIPTION,
             )
+        )
+
+        # Recent-trips sensor: always created (so users discover the entity);
+        # state reads "0 trips" when CONF_MAX_RECENT_TRIPS=0 and no service
+        # call has been used to seed it.
+        sensors.append(
+            ToyotaRecentTripsSensor(
+                coordinator=coordinator,
+                entry_id=entry.entry_id,
+                vehicle_index=index,
+                description=RECENT_TRIPS_ENTITY_DESCRIPTION,
+            )
+        )
+
+        # Extra sensors (community data not exposed by base platform).
+        sensors.extend(
+            _EXTRA_SENSOR_CLASSES[key](
+                coordinator=coordinator,
+                entry_id=entry.entry_id,
+                vehicle_index=index,
+                description=_EXTRA_SENSOR_DESCRIPTIONS[key],
+            )
+            for key in _EXTRA_SENSOR_CLASSES
+            if _EXTRA_SENSOR_CAPABILITY_CHECKS.get(key, _always_capable)(vehicle)
         )
 
     async_add_devices(sensors)

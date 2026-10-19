@@ -4,15 +4,101 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import re
+from typing import TYPE_CHECKING, Any
 
-from .const import CONF_BRAND_MAPPING
+from homeassistant.util import dt as dt_util
+
+from .const import CONF_BRAND_MAPPING, DOMAIN, REMOTE_DISPLAY_NAMES
 
 if TYPE_CHECKING:
     from datetime import timedelta
 
+    from homeassistant.core import HomeAssistant
     from pytoyoda.models.endpoints.vehicle_guid import VehicleGuidModel
     from pytoyoda.models.summary import Summary
+    from pytoyoda.models.vehicle import Vehicle
+
+_HTTP_CLIENT_ERROR = 400
+_HTTP_SERVER_ERROR = 600
+_FAILURE_STATUSES = frozenset({"error", "failed", "failure", "rejected"})
+_HTTP_CODE = re.compile(r"(?:^|[^0-9])([45][0-9]{2})(?:$|[^0-9])")
+
+
+def record_command_result(  # noqa: PLR0913
+    hass: HomeAssistant,
+    entry_id: str,
+    vin: str | None,
+    command: str,
+    *,
+    ok: bool,
+    code: Any = None,  # noqa: ANN401
+    detail: str | None = None,
+) -> None:
+    """Store the latest command response per car for diagnostics.
+
+    ``ok`` reflects response acceptance, not confirmed execution by the car.
+    Missing diagnostics state must not interfere with sending commands.
+    """
+    if not vin:
+        return
+    bucket = hass.data.get(DOMAIN, {}).get(f"{entry_id}_diag")
+    if bucket is None:
+        return
+    bucket.setdefault("last_command_result_per_vin", {})[vin] = {
+        "command": command,
+        "ok": ok,
+        "code": code,
+        "detail": detail,
+        "at": dt_util.now().isoformat(),
+    }
+
+
+def command_failure_reason(response: object) -> str | None:
+    """Return a safe reason when Toyota explicitly rejects a remote command.
+
+    Shared by every entity that posts a ``pytoyoda`` remote command (door
+    lock, hazard lights, buzzer, ...) so the same HTTP/status-shape parsing
+    isn't duplicated per platform.
+    """
+    errors = getattr(response, "errors", None)
+    if errors:
+        return "Toyota reported an error"
+    return _http_failure_reason(
+        getattr(response, "code", None)
+    ) or _status_failure_reason(getattr(response, "status", None))
+
+
+def _http_failure_reason(code: object) -> str | None:
+    """Return a reason for an HTTP client/server response code."""
+    if not isinstance(code, int):
+        return None
+    if _HTTP_CLIENT_ERROR <= code < _HTTP_SERVER_ERROR:
+        return f"Toyota returned HTTP {code}"
+    return None
+
+
+def _status_failure_reason(status: object) -> str | None:
+    """Return a reason for a known failure status or gateway message."""
+    if isinstance(status, str):
+        return (
+            "Toyota rejected the command"
+            if status.lower() in _FAILURE_STATUSES
+            else None
+        )
+    messages = getattr(status, "messages", None) or ()
+    return (
+        "Toyota rejected the command" if _has_http_failure_message(messages) else None
+    )
+
+
+def _has_http_failure_message(messages: object) -> bool:
+    """Return whether a gateway message contains an HTTP 4xx or 5xx code."""
+    return any(
+        isinstance(response_code := getattr(message, "response_code", ""), str)
+        and _HTTP_CODE.search(response_code)
+        for message in messages
+    )
 
 
 def td_to_hoursminutes(td: timedelta | None) -> str | None:
@@ -102,6 +188,9 @@ def format_statistics_attributes(
         else None,
         "Countries": statistics.countries or [],
         "Duration": str(statistics.duration) if statistics.duration else None,
+        "Hybrid_score": round(statistics.hybrid_score, 1)
+        if statistics.hybrid_score is not None
+        else None,
     }
 
     if vehicle_info.fuel_type is not None:
@@ -145,3 +234,83 @@ def charging_status_key(status: str) -> str:
     if status == "chargeComplete":
         return "charge_complete"
     return status
+
+
+def decode_remote_display(value: Any) -> str:  # noqa: ANN401
+    """Decode a RemoteDisplayStatus value to its enum name.
+
+    ``remote_display`` arrives as an int, a numeric string, or (rarely) an
+    already-decoded string. ``7`` / ``ACTIVATED`` is the only state in which the
+    car will actually act on a remote command; surfaced in diagnostics.
+    """
+    if isinstance(value, bool):  # bool is an int subclass — guard first
+        return f"<non-status {value!r}>"
+    if isinstance(value, int):
+        return REMOTE_DISPLAY_NAMES.get(value, f"<unknown {value}>")
+    if isinstance(value, str):
+        if value.isdigit():
+            return REMOTE_DISPLAY_NAMES.get(int(value), f"<unknown {value}>")
+        return value
+    if value is None:
+        return "<missing>"
+    return "<non-status, see raw>"
+
+
+def vehicle_has_climate_capability(vehicle: Vehicle) -> bool:
+    """Check whether a vehicle supports remote climate control.
+
+    Mirrors pytoyoda's own ``Vehicle._climate_capable()`` gate for the
+    climate_status/climate_settings endpoints: some vehicles (notably BEVs
+    and certain PHEVs) advertise climate support only through
+    ``extended_capabilities`` rather than through
+    ``features.climate_start_engine`` (see issue #192). Vehicles that fail
+    both checks never get a populated ``climate_status`` from pytoyoda, so
+    entities gated on this always read as unknown/unavailable rather than
+    just being created and never updating.
+    """
+    try:
+        info = vehicle._vehicle_info  # noqa : SLF001
+        if getattr(getattr(info, "features", False), "climate_start_engine", False):
+            return True
+        caps = getattr(info, "extended_capabilities", False)
+        return any(
+            getattr(caps, cap, False)
+            for cap in (
+                "climate_capable",
+                "econnect_climate_capable",
+                "remote_engine_start_stop",
+            )
+        )
+    except Exception:  # pylint: disable=W0718 # noqa : BLE001
+        return False
+
+
+def predict_climate_class(features: Any, ext: Any) -> tuple[str, str]:  # noqa: ANN401
+    """Predict a car's remote-climate archetype from its capability flags.
+
+    Lets a diagnostics reader see which climate code path a car should follow
+    without replaying endpoint calls. Returns ``(class, human_hint)``.
+    """
+    cse = getattr(features, "climate_start_engine", False)
+    cc = getattr(ext, "climate_capable", False)
+    ctf = getattr(ext, "climate_temperature_control_full", False)
+    ctl = getattr(ext, "climate_temperature_control_limited", False)
+    ecc = getattr(ext, "econnect_climate_capable", False)
+    res = getattr(ext, "remote_engine_start_stop", False)
+
+    has_temp_control = ctf or ctl
+    if cc:
+        return (
+            ("FULL_CLIMATE", "target temp + on/off via V2 climate-control")
+            if has_temp_control
+            else ("CLIMATE_NO_TEMP", "on/off + defrost toggle; no target temp")
+        )
+    if res:
+        return "ENGINE_PREHEAT", "engine-preheat on/off only; auto-off after ~20 min"
+    if ecc:
+        return "ECONNECT", "Stellantis-derived variant; treat like FULL_CLIMATE"
+    if cse:
+        return "LEGACY_FLAG", (
+            "features.climate_start_engine only; behaviour depends on extended flags"
+        )
+    return "NO_CLIMATE", "no remote-climate flags set"

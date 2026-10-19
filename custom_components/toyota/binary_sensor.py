@@ -322,7 +322,7 @@ TRUNK_DOOR_OPEN_ENTITY_DESCRIPTION = ToyotaBinaryEntityDescription(
     translation_key="trunk_door",
     icon="mdi:car-door",
     entity_category=EntityCategory.DIAGNOSTIC,
-    device_class=BinarySensorDeviceClass.WINDOW,
+    device_class=BinarySensorDeviceClass.DOOR,
     value_fn=lambda vehicle: _inv_or_none(
         getattr(
             getattr(getattr(vehicle.lock_status, "doors", None), "trunk", None),
@@ -334,6 +334,105 @@ TRUNK_DOOR_OPEN_ENTITY_DESCRIPTION = ToyotaBinaryEntityDescription(
         LAST_UPDATED: getattr(vehicle.lock_status, "last_updated", None),
     },
 )
+
+
+def _health_warnings(vehicle: Vehicle) -> list[Any] | None:
+    """The vehicle-health warning list, or None if health has not reported.
+
+    ``vehicle.dashboard`` is an uncached computed property (constructs a new
+    Dashboard each access), so callers should bind this result once per read.
+    """
+    dashboard = vehicle.dashboard
+    return dashboard.warning_lights if dashboard else None
+
+
+def _health_problem_state(vehicle: Vehicle) -> bool | None:
+    """Problem state: on = warnings present, off = empty list, None = unknown.
+
+    Note: an endpoint that reports ``warning: null`` is indistinguishable from
+    one that never reported — both read as unknown, never as a false "off".
+    """
+    warnings = _health_warnings(vehicle)
+    return None if warnings is None else len(warnings) > 0
+
+
+VEHICLE_HEALTH_ENTITY_DESCRIPTION = ToyotaBinaryEntityDescription(
+    key="vehicle_health",
+    translation_key="vehicle_health",
+    icon="mdi:car-wrench",
+    entity_category=EntityCategory.DIAGNOSTIC,
+    device_class=BinarySensorDeviceClass.PROBLEM,
+    value_fn=_health_problem_state,
+    attributes_fn=lambda vehicle: {
+        "warnings": _health_warnings(vehicle),
+    },
+)
+
+
+DRIVING_STATUS_ENTITY_DESCRIPTION = ToyotaBinaryEntityDescription(
+    key="driving",
+    translation_key="driving",
+    icon="mdi:car-brake-parking",
+    entity_category=EntityCategory.DIAGNOSTIC,
+    device_class=BinarySensorDeviceClass.MOVING,
+    # value_fn/attributes_fn are unused for this entity (it reads coordinator
+    # diag dicts, not `vehicle`, via ToyotaDrivingStatusBinarySensor below) but
+    # ToyotaBinaryEntityDescription requires them.
+    value_fn=lambda _vehicle: None,
+    attributes_fn=lambda _vehicle: None,
+)
+
+
+class ToyotaDrivingStatusBinarySensor(ToyotaBaseEntity, BinarySensorEntity):
+    """Best-effort "is the car currently driving" binary sensor.
+
+    IMPORTANT LIMITATION: Toyota's API does not expose a live ignition/GPS
+    "driving" signal. This entity infers movement by comparing the vehicle's
+    odometer reading against the value recorded on the previous successful
+    poll cycle: if the odometer advanced, the car is considered to have been
+    "driving" since the last check. This means the state can lag by up to
+    your configured polling interval (``polling_interval_minutes``, default
+    6 minutes, up to 1440 minutes / disabled) - it is NOT a real-time signal
+    and should not be used where instant detection is required. When no
+    odometer reading has ever been recorded for this vehicle (e.g. right
+    after setup, or on a cycle where the odometer endpoint didn't report),
+    the sensor reports ``unknown`` rather than falsely "off".
+    """
+
+    @property
+    def available(self) -> bool:
+        """Diagnostic sensor: always considered available, like other diag sensors."""
+        return True
+
+    @property
+    def is_on(self) -> bool | None:
+        """Return whether the odometer advanced between the last two poll cycles."""
+        vin = getattr(self.vehicle, "vin", None)
+        if not vin:
+            return None
+        last_odometer_per_vin = getattr(
+            self.coordinator, "_diag_last_odometer_km_per_vin", None
+        )
+        if last_odometer_per_vin is None or last_odometer_per_vin.get(vin) is None:
+            # Odometer has never been recorded for this vehicle yet.
+            return None
+        was_moving_per_vin = getattr(
+            self.coordinator, "_diag_was_moving_last_cycle_per_vin", None
+        )
+        if was_moving_per_vin is None:
+            return None
+        return was_moving_per_vin.get(vin, False)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """Return the attributes of the sensor."""
+        return {
+            "note": (
+                "Reflects whether the odometer advanced between the last two "
+                "poll cycles; bound by your configured polling interval, not "
+                "a live GPS/ignition signal."
+            ),
+        }
 
 
 async def async_setup_entry(
@@ -454,23 +553,34 @@ async def async_setup_entry(
                 ),
                 REAR_PASSENGER_DOOR_WINDOW_STATUS_ENTITY_DESCRIPTION,
             ),
-            # TODO(CM000n): Find correct matching capabilities in _vehicle_info # noqa : TD003, FIX002, E501
+            # Deliberately not gated on a capability flag: Toyota publishes
+            # no trunk *status* flag. The nearest candidates
+            # (extended_capabilities.trunk_lock_unlock_capable /
+            # .power_tailgate_capable, remote_service_capabilities.
+            # trunk_capable) all describe remote *commands*, not status
+            # reporting. Gating these on bonnet_status, the hood's flag, was
+            # wrong in both directions: it created trunk entities on cars
+            # that never report a trunk, and hid them on cars that do. A
+            # trunk that never reports now reads as unknown, the same
+            # posture as vehicle health below. Resolves the capability-
+            # matching question left open here, and ha_toyota#87.
             (
-                getattr(
-                    getattr(vehicle._vehicle_info, "extended_capabilities", False),  # noqa : SLF001
-                    "bonnet_status",
-                    False,
-                ),
+                True,
                 TRUNK_DOOR_LOCK_ENTITY_DESCRIPTION,
             ),
-            # TODO(CM000n): Find correct matching capabilities in _vehicle_info # noqa : TD003, FIX002, E501
             (
-                getattr(
-                    getattr(vehicle._vehicle_info, "extended_capabilities", False),  # noqa : SLF001
-                    "bonnet_status",
-                    False,
-                ),
+                True,
                 TRUNK_DOOR_OPEN_ENTITY_DESCRIPTION,
+            ),
+            # Deliberately not gated on extended_capabilities
+            # (dashboard_warning_lights) or features.vehicle_health_report:
+            # pytoyoda fetches the health endpoint unconditionally, and Toyota
+            # capability flags under-report actual support (e.g. steering_heater
+            # is False on cars that honor it). An endpoint that never reports
+            # simply reads as unknown.
+            (
+                True,
+                VEHICLE_HEALTH_ENTITY_DESCRIPTION,
             ),
         ]
 
@@ -483,6 +593,17 @@ async def async_setup_entry(
             )
             for capability, description in capabilities_descriptions
             if capability
+        )
+        # Deliberately not gated on a capability flag: the odometer is a
+        # baseline signal every supported vehicle reports, unlike the
+        # extended_capabilities-gated door/window sensors above.
+        binary_sensors.append(
+            ToyotaDrivingStatusBinarySensor(
+                coordinator=coordinator,
+                entry_id=entry.entry_id,
+                vehicle_index=index,
+                description=DRIVING_STATUS_ENTITY_DESCRIPTION,
+            )
         )
     async_add_devices(binary_sensors, True)  # noqa : FBT003
 
